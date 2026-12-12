@@ -2,7 +2,17 @@ from autograd.core import primitive_with_deprecation_warnings as primitive
 
 from .builtins import dict, isinstance, list, tuple, type
 from .differential_operators import (
+    JACOBIAN_BLOCK_SIZE,
+    JACOBIAN_CHUNK_SIZE,
+    CancellationToken,
+    CancelToken,
+    ChunkedJacobian,
+    ChunkedJacobianCancelled,
+    ChunkedJacobianRunner,
+    JacobianCancelled,
     checkpoint,
+    chunk_jacobian,
+    chunked_jacobian,
     deriv,
     elementwise_grad,
     grad,
@@ -13,6 +23,7 @@ from .differential_operators import (
     hessian_vector_product,
     holomorphic_grad,
     jacobian,
+    jacobian_chunked,
     make_ggnvp,
     make_hvp,
     make_jvp,
