@@ -2,7 +2,7 @@ from functools import reduce
 from itertools import count
 from typing import ClassVar
 
-from .tracer import Box, Node, getval, isbox, primitive, toposort, trace
+from .tracer import Box, Node, getval, isbox, nodes_present, primitive, toposort, trace_structured
 from .util import func, subval
 
 # -------------------- reverse mode --------------------
@@ -10,17 +10,155 @@ from .util import func, subval
 
 def make_vjp(fun, x):
     start_node = VJPNode.new_root()
-    end_value, end_node = trace(start_node, fun, x)
-    if end_node is None:
+    end_value, end_nodes = trace_structured(start_node, fun, x)
+    if _is_structured_output(end_nodes):
+        # Structured outputs are matched leaf-by-leaf against the cotangent.
+        # The mapping is built from this trace alone and validates on every
+        # call, so no state (and no partial result) can survive a failed call
+        # or leak into a later call with a different structure.
+        cotangent_map = make_cotangent_map(end_nodes, end_value)
+        output_nodes = flatten_nodes(end_nodes)
+        if output_nodes:
 
+            def vjp(g):
+                return backward_pass_structured(cotangent_map(g), output_nodes)
+        else:
+
+            def vjp(g):
+                # A structured output with no traced leaves is legal (e.g. an
+                # empty container); its cotangent still has to be well formed.
+                cotangent_map(g)
+                return vspace(x).zeros()
+
+    elif not nodes_present(end_nodes):
+        # Preserve the historical plain-output path exactly.
         def vjp(g):
             return vspace(x).zeros()
+
     else:
 
         def vjp(g):
-            return backward_pass(g, end_node)
+            return backward_pass(g, end_nodes)
 
     return vjp, end_value
+
+
+def _is_structured_output(end_nodes):
+    t = type(end_nodes)
+    return t is dict or t is list or t is tuple
+
+
+class StructuredOutputError(Exception):
+    """Base class for errors raised while matching a cotangent to the output
+    structure of a function differentiated with `make_vjp`."""
+
+
+class StructureKeyError(StructuredOutputError, KeyError):
+    """A cotangent container is missing a key present in the output."""
+
+
+class StructureShapeError(StructuredOutputError, TypeError, ValueError):
+    """A cotangent container does not match the output structure, or a leaf
+    cotangent does not match its leaf value's shape/type."""
+
+
+def _container_kind(value):
+    """The plain container type of `value`, looking through a Box for
+    higher-order traces.  Returns None for anything else."""
+    t = type(value)
+    if t is dict or t is list or t is tuple:
+        return t
+    if isbox(value):
+        tv = type(getval(value))
+        if tv is dict or tv is list or tv is tuple:
+            return tv
+    return None
+
+
+def make_cotangent_map(end_nodes, end_value):
+    """Builds a function mapping a user-supplied cotangent to a list of
+    `(node, cotangent)` pairs, one per traced output leaf.
+
+    The mapping walks the *output* structure captured by the trace and fails
+    with a deterministic error if the supplied cotangent does not match it:
+    missing/extra dict keys, mismatched container kinds, or leaf cotangents
+    whose shape/type is not a valid cotangent for the corresponding output
+    leaf.  Empty containers are retained rather than dropped, so every leaf
+    keeps its position.  Nothing is cached between calls: the mapping is
+    derived afresh from the trace that produced `end_nodes`, and `collect`
+    runs on every invocation."""
+
+    def collect(nodes, value, g):
+        if isinstance(nodes, Node):
+            _check_leaf_cotangent(value, g)
+            return [(nodes, g)]
+        if nodes is None:
+            # This leaf does not depend on the input; its cotangent must
+            # still be well formed, but contributes no gradient.
+            _check_leaf_cotangent(value, g)
+            return []
+        if type(nodes) is dict:
+            if _container_kind(g) is not dict:
+                raise StructureShapeError(
+                    f"Cotangent container {type(g).__name__} does not match output container dict"
+                )
+            missing = [key for key in nodes if key not in g]
+            if missing:
+                raise StructureKeyError(f"Cotangent dict is missing output keys {missing!r}")
+            extra = [key for key in g if key not in nodes]
+            if extra:
+                raise StructureKeyError(f"Cotangent dict has unknown keys {extra!r}")
+            pairs = []
+            for key in nodes:
+                pairs.extend(collect(nodes[key], value[key], g[key]))
+            return pairs
+        if type(nodes) is list or type(nodes) is tuple:
+            g_kind = _container_kind(g)
+            if g_kind is not type(nodes):
+                raise StructureShapeError(
+                    f"Cotangent container {type(getval(g)).__name__} does not match output container "
+                    f"{type(nodes).__name__}"
+                )
+            if len(g) != len(nodes):
+                raise StructureShapeError(
+                    f"Cotangent sequence has length {len(g)}, output has length {len(nodes)}"
+                )
+            pairs = []
+            for i, node in enumerate(nodes):
+                pairs.extend(collect(node, value[i], g[i]))
+            return pairs
+        raise StructureShapeError(f"Unsupported output structure element {nodes!r}")
+
+    def cotangent_map(g):
+        return collect(end_nodes, end_value, g)
+
+    return cotangent_map
+
+
+def _check_leaf_cotangent(value, g):
+    if isbox(value) or isbox(g) or type(g) in sparse_object_types:
+        # Boxed output leaves (autograd.builtins containers, LAPACK result
+        # tuples, ...) have their own VJPs which interpret the cotangent, and
+        # a boxed cotangent can only arise from a higher-order trace.
+        return
+    if type(g) is dict or type(g) is list or type(g) is tuple:
+        raise StructureShapeError(
+            f"Cotangent {type(g).__name__} does not match scalar/array output leaf {value!r}"
+        )
+    try:
+        value_shape = vspace(value).shape
+    except (TypeError, AttributeError):
+        # The output leaf is not something with a vector space (e.g. an
+        # independent non-numeric value); there is no shape to check against.
+        return
+    try:
+        g_shape = vspace(g).shape
+    except (TypeError, AttributeError) as err:
+        raise StructureShapeError(f"Invalid cotangent leaf {g!r}") from err
+    if value_shape != g_shape:
+        raise StructureShapeError(
+            f"Cotangent leaf has shape {g_shape}, expected {value_shape} for output leaf {value!r}"
+        )
 
 
 def backward_pass(g, end_node):
@@ -31,6 +169,70 @@ def backward_pass(g, end_node):
         for parent, ingrad in zip(node.parents, ingrads):
             outgrads[parent] = add_outgrads(outgrads.get(parent), ingrad)
     return outgrad[0]
+
+
+def backward_pass_structured(pairs, output_nodes):
+    outgrads = {}
+    for node, g in pairs:
+        outgrads[node] = add_outgrads(outgrads.get(node), g)
+    visited = False
+    for node in toposort_outputs(output_nodes):
+        visited = True
+        try:
+            outgrad = outgrads.pop(node)
+        except KeyError:
+            raise RuntimeError(f"No cotangent reached output node {node!r}") from None
+        ingrads = node.vjp(outgrad[0])
+        for parent, ingrad in zip(node.parents, ingrads):
+            outgrads[parent] = add_outgrads(outgrads.get(parent), ingrad)
+    assert visited, "structured backward pass requires at least one output node"
+    return outgrad[0]
+
+
+def flatten_nodes(nodes):
+    """Flattens a node structure (as produced by `trace_structured`) into a
+    flat list of traced nodes, dropping independent leaves and preserving the
+    relative order of traced leaves."""
+    if isinstance(nodes, Node):
+        return [nodes]
+    if nodes is None:
+        return []
+    if type(nodes) is dict:
+        found = []
+        for node in nodes.values():
+            found.extend(flatten_nodes(node))
+        return found
+    found = []
+    for node in nodes:
+        found.extend(flatten_nodes(node))
+    return found
+
+
+def toposort_outputs(output_nodes):
+    """Yields every traced output node exactly once, in dependency order.
+
+    The outputs may share subgraphs (or even be the same node several times),
+    so we wrap them in a synthetic `EndNode` whose parents are the outputs and
+    let the regular toposort visit each node once.  The synthetic node itself
+    is skipped."""
+    sink = EndNode(output_nodes)
+    for node in toposort(sink):
+        if node is not sink:
+            yield node
+
+
+class EndNode(Node):
+    """Synthetic node whose parents are the traced output nodes, so that the
+    shared graph behind several outputs is visited in a valid order.  Its VJP
+    is never computed."""
+
+    __slots__ = ["parents"]
+
+    def __init__(self, nodes):
+        self.parents = tuple(nodes)
+
+    def initialize_root(self):
+        self.parents = ()
 
 
 class VJPNode(Node):
@@ -114,13 +316,33 @@ def translate_vjp(vjpfun, fun, argnum):
 def make_jvp(fun, x):
     def jvp(g):
         start_node = JVPNode.new_root(g)
-        end_value, end_node = trace(start_node, fun, x)
-        if end_node is None:
+        end_value, end_nodes = trace_structured(start_node, fun, x)
+        if _is_structured_output(end_nodes):
+            values = _map_output_tree(
+                lambda node, value: vspace(value).zeros() if node is None else node.g,
+                end_nodes,
+                end_value,
+            )
+            return end_value, values
+        if end_nodes is None:
             return end_value, vspace(end_value).zeros()
         else:
-            return end_value, end_node.g
+            return end_value, end_nodes.g
 
     return jvp
+
+
+def _map_output_tree(f, nodes, values):
+    """Applies `f(node, value)` to every leaf of a structure produced by
+    `trace_structured`, mirroring the container structure (including empty
+    containers)."""
+    if isinstance(nodes, Node) or nodes is None:
+        return f(nodes, values)
+    if type(nodes) is dict:
+        return {key: _map_output_tree(f, nodes[key], values[key]) for key in nodes}
+    if type(nodes) is list:
+        return [_map_output_tree(f, node, value) for node, value in zip(nodes, values)]
+    return tuple(_map_output_tree(f, node, value) for node, value in zip(nodes, values))
 
 
 class JVPNode(Node):

@@ -22,6 +22,60 @@ def trace(start_node, fun, x):
             return end_box, None
 
 
+def _unbox_tree(value, trace):
+    """Replace boxes belonging to `trace` by their values, mirroring the
+    container structure.  Alongside each value we build a structure holding
+    the corresponding nodes (or None for leaves that don't depend on this
+    trace)."""
+    if isbox(value):
+        if value._trace == trace:
+            return value._value, value._node
+        return value, None
+    t = type(value)
+    if t is dict:
+        items = [(key, _unbox_tree(val, trace)) for key, val in value.items()]
+        values = {key: val for key, (val, _) in items}
+        nodes = {key: node for key, (_, node) in items}
+        return values, nodes
+    if t is list:
+        items = [_unbox_tree(val, trace) for val in value]
+        return [val for val, _ in items], [node for _, node in items]
+    if t is tuple:
+        items = [_unbox_tree(val, trace) for val in value]
+        return tuple(val for val, _ in items), tuple(node for _, node in items)
+    return value, None
+
+
+def nodes_present(nodes):
+    """True if a node structure (as produced by `_unbox_tree`) contains at
+    least one traced node.  Empty containers and leaves that are independent
+    of the trace do not count."""
+    if isinstance(nodes, Node):
+        return True
+    if nodes is None:
+        return False
+    if type(nodes) is dict:
+        return any(nodes_present(node) for node in nodes.values())
+    return any(nodes_present(node) for node in nodes)
+
+
+def trace_structured(start_node, fun, x):
+    """Like `trace`, but descends into plain dict/list/tuple outputs so that a
+    function may return several traced leaves at once.
+
+    Returns `(end_value, end_nodes)`.  For a non-container output this is the
+    same pair `trace` would return (the node may be `None`).  For a container
+    output both values mirror the container, with `end_nodes` holding a node
+    or `None` at every leaf and preserving empty containers."""
+    with trace_stack.new_trace() as t:
+        start_box = new_box(x, t, start_node)
+        end_value = fun(start_box)
+        values, nodes = _unbox_tree(end_value, t)
+        if not nodes_present(nodes):
+            warnings.warn("Output seems independent of input.")
+        return values, nodes
+
+
 class Node:
     __slots__ = []
 
