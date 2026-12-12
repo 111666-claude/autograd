@@ -1,3 +1,4 @@
+import threading
 from functools import partial
 from itertools import repeat
 
@@ -24,22 +25,41 @@ class ConstGraphNode(Node):
 
 def const_graph_unary(fun):
     graph = []
-    _fun = [fun]  # Allow fun to be freed, since it may have bound args
+    # Keep the function until the one-time trace succeeds. Retaining it (rather
+    # than popping it before tracing) means a failed or cancelled first call
+    # leaves the cache empty and the function intact, so the next caller can
+    # still build the graph.
+    _fun = [fun]
+
+    # See https://py-free-threading.github.io/porting/#locking
+    # The graph is traced once and the immutable result is shared by every
+    # thread. The lock serializes only the one-time fill and the hand-off to
+    # replay; once the graph is published, callers hold the lock only long
+    # enough to read the reference, so concurrent replays run in parallel.
+    lock = threading.Lock()
+
+    def replay(_graph, x):
+        vals = {_graph[0]: x}
+        for node in _graph[1:]:
+            vals[node] = node.partial_fun([vals[p] for p in node.parents])
+        return vals[node]
 
     def maybe_cached_fun(x):
-        if graph:
+        with lock:
+            if not graph:
+                start_node = ConstGraphNode.new_root()
+                # The fill runs in this caller's own trace context, so a
+                # failure or cancellation here cannot leak into another task.
+                end_value, end_node = trace(start_node, _fun[0], x)
+                if end_node is None:
+                    raise ValueError("Output is independent of input")
+                graph.append(list(toposort(end_node))[::-1])
+                _fun[0] = None  # release the bound function
+                return end_value
             _graph = graph[0]
-            vals = {_graph[0]: x}
-            for node in _graph[1:]:
-                vals[node] = node.partial_fun([vals[p] for p in node.parents])
-            return vals[node]
-        else:
-            start_node = ConstGraphNode.new_root()
-            end_value, end_node = trace(start_node, _fun.pop(), x)
-            if end_node is None:
-                raise ValueError("Output is independent of input")
-            graph.append(list(toposort(end_node))[::-1])
-            return end_value
+        # Replay outside the lock: the graph is immutable, and each call builds
+        # its own value map, so no node or intermediate value is shared.
+        return replay(_graph, x)
 
     return maybe_cached_fun
 

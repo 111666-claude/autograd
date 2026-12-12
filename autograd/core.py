@@ -232,7 +232,13 @@ class VSpace:
     def standard_basis(self):
         assert False, repr(self)
 
-    def randn(self):
+    def randn(self, rng=None):
+        """Draw a standard-normal random element of this vector space.
+
+        ``rng`` may be any object with NumPy's ``randn`` interface (e.g. a
+        :class:`numpy.random.RandomState`).  When omitted the global NumPy RNG
+        is used, which keeps the historical behaviour.  Passing an explicit
+        RNG lets callers keep their random stream local to a task/thread."""
         assert False, repr(self)
 
     @primitive

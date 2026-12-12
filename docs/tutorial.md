@@ -282,6 +282,40 @@ print "Gradient: ", grad_of_example(np.array([1.5, 6.7, 1e-10])
 
 This example can be found as a Python script [here](../examples/define_gradient.py).
 
+## Concurrency and isolation
+
+Autograd can differentiate from several threads (and several `asyncio` tasks) at once. The bookkeeping that records a differentiation — the nesting depth of traces, the intermediate nodes, and the reverse-mode closures — belongs to the task that started it, so a differentiation running in one thread cannot disturb one running in another.
+
+For example, you can build a gradient function once and then call it from a pool of threads, each with its own input:
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+
+import autograd.numpy as np
+from autograd import grad
+
+def loss(x):
+    return np.sum(np.sin(x) ** 2 + np.exp(x))
+
+grad_loss = grad(loss)
+
+inputs = [np.full(3, float(i)) for i in range(8)]
+with ThreadPoolExecutor(max_workers=8) as pool:
+    grads = list(pool.map(grad_loss, inputs))
+```
+
+Every thread computes its own gradient and gets the same answer it would get serially, with no locking on your part. The active trace is unwound on the normal path, when the differentiated function raises, and when the surrounding `asyncio` task is cancelled, so a later differentiation starts from a clean context. Inspect the current task's nesting depth with `autograd.tracer.trace_stack.top` (`-1` when idle).
+
+The compiled graph cached by `autograd.misc.const_graph` is intentionally shared between tasks: it is built once and only replayed afterwards, and concurrent first calls are serialized until the cache is filled. A failed or cancelled first call leaves the cache empty, so the next caller builds it normally.
+
+A few things are worth keeping in mind once you start using threads.
+
+- Define your functions and register their gradients before you start any threads. Building a primitive with `primitive` and giving it a gradient with `defvjp` or `defjvp` updates tables that the whole process shares, so it is meant to run once when your module is imported, rather than from a worker thread while other threads are differentiating.
+
+- Let each differentiation own its inputs. A single call to `grad`, `jacobian`, or any of the other operators should run from start to finish in one thread, and handing a single boxed value or a half-finished differentiation to another thread is not supported.
+
+- Finally, remember that Autograd is built on NumPy, and NumPy doesn't let you safely mutate the same array from more than one thread. See [NumPy's thread safety guide](https://numpy.org/doc/stable/reference/thread_safety.html) for the details. If you share arrays between threads, treat them as read-only or add your own locking.
+
 ## Complex numbers
 
 Autograd supports complex arrays and scalars using a convention described as follows.

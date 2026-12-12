@@ -1,6 +1,7 @@
 import warnings
 from collections import defaultdict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import ClassVar
 
 import numpy as np
@@ -141,14 +142,49 @@ def find_top_boxed_args(args):
 
 
 class TraceStack:
-    def __init__(self):
-        self.top = -1
+    """Tracks the nesting depth of differentiation traces.
+
+    Each instance stores its depth in a :class:`~contextvars.ContextVar`
+    rather than in a plain attribute, so every thread and every ``asyncio``
+    task gets its own independent counter.  A differentiation running in one
+    task can therefore nest traces, raise, or be cancelled without disturbing
+    the trace depth or the recorded graph of another task.
+
+    ``top`` is exposed as a read-only property for backwards compatibility
+    with code that inspected the old global counter."""
+
+    def __init__(self, name="autograd_trace_stack_top"):
+        self._top = ContextVar(name, default=-1)
+
+    @property
+    def top(self):
+        """Current trace nesting depth for this thread/task (``-1`` if idle)."""
+        return self._top.get()
+
+    def depth(self):
+        """Alias for :attr:`top`, the current nesting depth."""
+        return self._top.get()
+
+    def active(self):
+        """Whether at least one differentiation trace is active here."""
+        return self._top.get() >= 0
 
     @contextmanager
     def new_trace(self):
-        self.top += 1
-        yield self.top
-        self.top -= 1
+        """Push a new trace level for the duration of the ``with`` block.
+
+        The counter is restored in a ``finally`` block, so it is unwound on
+        the normal path, on exceptions, and when the surrounding ``asyncio``
+        task is cancelled.  ``ContextVar.reset`` restores the *previous*
+        value rather than blindly decrementing, which keeps nested traces
+        balanced even if a trace is entered from a copied context.
+        """
+        top = self._top.get() + 1
+        token = self._top.set(top)
+        try:
+            yield top
+        finally:
+            self._top.reset(token)
 
 
 trace_stack = TraceStack()
