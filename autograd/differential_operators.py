@@ -10,11 +10,16 @@ import warnings
 
 import autograd.numpy as np
 
+from ._checkpoint_rng import (
+    checkpoint_rng_session,
+    current_checkpoint_session,
+    replay_checkpoint_rng,
+)
 from .builtins import tuple as atuple
 from .core import make_jvp as _make_jvp
 from .core import make_vjp as _make_vjp
 from .extend import defvjp_argnum, primitive, vspace
-from .wrap_util import unary_to_nary
+from .wrap_util import unary_to_nary, wraps
 
 make_vjp = unary_to_nary(_make_vjp)
 make_jvp = unary_to_nary(_make_jvp)
@@ -232,11 +237,46 @@ def checkpoint(fun):
     computed during the forward pass of `fun` are discarded and then recomputed
     for the backward pass. Useful to save memory, effectively trading off time
     and memory. See e.g. arxiv.org/abs/1604.06174.
+
+    Random state is replayed: if `fun` draws from the global NumPy (or Python
+    `random`) stream, the random state at the start of the checkpoint call is
+    captured and every recomputation restores that same state before running
+    `fun`. The recomputed forward therefore draws exactly the same random
+    values as the original forward, so the checkpointed gradient matches the
+    gradient of the realized forward record (also for repeated and nested
+    higher-order differentiation). Replays are local to the checkpoint call
+    and restore the caller's live stream afterwards; on success the caller's
+    random sequence has advanced by exactly one forward's worth of draws, while
+    a failed or cancelled checkpoint rolls the stream back to the captured
+    state so a retry resumes from the original checkpoint.
     """
 
     def wrapped_grad(argnum, ans, args, kwargs):
-        return make_vjp(fun, argnum)(*args, **kwargs)[0]
+        def recompute_vjp():
+            return make_vjp(fun, argnum)(*args, **kwargs)[0]
+
+        session = current_checkpoint_session()
+        if session is None:
+            # No checkpoint session is active (e.g. the primitive was invoked
+            # outside the scoped wrapper); keep the historical behavior.
+            return recompute_vjp()
+        with replay_checkpoint_rng(session):
+            return recompute_vjp()
 
     wrapped = primitive(fun)
     defvjp_argnum(wrapped, wrapped_grad)
-    return wrapped
+
+    @wraps(fun)
+    def checkpointed(*args, **kwargs):
+        # One session per top-level checkpoint invocation.  The session stays
+        # active while the primitive creates its nodes and builds their VJPs,
+        # which is when the recomputation forwards run.
+        with checkpoint_rng_session():
+            return wrapped(*args, **kwargs)
+
+    # Preserve the attributes of the primitive originally returned here:
+    # `checkpoint(fun).fun` is the wrapped user function and the callable is
+    # flagged as an autograd primitive.
+    checkpointed.fun = fun
+    checkpointed._is_autograd_primitive = True
+    return checkpointed
